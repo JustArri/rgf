@@ -124,15 +124,42 @@ pub fn update_header(content: &str, header: &str, compare_url: &str) -> String {
     }
 
     if write_url {
-        out.push(String::new());
+        if out.last().is_some_and(|line| !line.is_empty()) {
+            out.push(String::new());
+        }
+
         out.push(compare_url);
     }
 
     join(out)
 }
 
+fn is_link_definition(line: &str) -> bool {
+    line.starts_with('[') && line.contains("]: ")
+}
+
+/// Index of the first link definition in the block of link definitions (and
+/// blank lines) that ends the file, or the length when there is none.
+fn trailing_links_start(lines: &[String]) -> usize {
+    let mut start = lines.len();
+
+    for (i, line) in lines.iter().enumerate().rev() {
+        if is_link_definition(line) {
+            start = i;
+        } else if !line.is_empty() {
+            break;
+        }
+    }
+
+    start
+}
+
 /// Adds ` - message` under `### <keyword>` of the `Unreleased` section. Missing
 /// section or keyword heading is created, keeping the order of [`KEYWORDS`].
+///
+/// Unlike omgf, sections added before the first release go above the link
+/// definitions, and the link definitions are kept apart by a blank line (without
+/// it Markdown renders them as part of the last list item).
 pub fn write_line(content: &str, keyword: usize, message: &str, compare_url: &str) -> String {
     let message = awk_unescape(message);
     let compare_url = awk_unescape(compare_url);
@@ -190,18 +217,32 @@ pub fn write_line(content: &str, keyword: usize, message: &str, compare_url: &st
     }
 
     if write_msg {
-        out.push(String::new());
+        let mut section = vec![String::new()];
 
         if !unreleased {
-            out.push("## [Unreleased]".to_owned());
+            section.push("## [Unreleased]".to_owned());
         }
 
-        out.push(kw_heading);
-        out.push(msg_line);
+        section.push(kw_heading);
+        section.push(msg_line);
+
+        let at = trailing_links_start(&out);
+
+        // the section takes over the blank line before the links, which is
+        // added back below
+        let at = if at > 0 && out[at - 1].is_empty() { at - 1 } else { at };
+
+        out.splice(at..at, section);
     }
 
     if write_url {
         out.push(compare_url);
+    }
+
+    let at = trailing_links_start(&out);
+
+    if at > 0 && at < out.len() && !out[at - 1].is_empty() {
+        out.insert(at, String::new());
     }
 
     join(out)
@@ -290,7 +331,18 @@ mod tests {
     fn write_line_into_empty_changelog() {
         let out = write_line("# Change Log\n", 0, "X", "[Unreleased]: a..b");
 
-        assert_eq!(out, "# Change Log\n\n## [Unreleased]\n### Added\n - X\n[Unreleased]: a..b\n");
+        assert_eq!(out, "# Change Log\n\n## [Unreleased]\n### Added\n - X\n\n[Unreleased]: a..b\n");
+    }
+
+    #[test]
+    fn write_line_keeps_links_last_before_first_release() {
+        let first = write_line("# Change Log\n", 0, "X", "[Unreleased]: a..b");
+        let out = write_line(&first, 4, "Y", "[Unreleased]: a..b");
+
+        assert_eq!(
+            out,
+            "# Change Log\n\n## [Unreleased]\n### Added\n - X\n\n### Fixed\n - Y\n\n[Unreleased]: a..b\n"
+        );
     }
 
     #[test]
@@ -309,6 +361,14 @@ mod tests {
         let out = update_header("# Change Log\n", "## [0.1.0] - d", "[0.1.0]: a..b");
 
         assert_eq!(out, "# Change Log\n## [0.1.0] - d\n\n[0.1.0]: a..b\n");
+    }
+
+    #[test]
+    fn update_header_first_release_keeps_one_blank_line() {
+        let first = write_line("# Change Log\n", 0, "X", "[Unreleased]: a..b");
+        let out = update_header(&first, "## [0.1.0] - d", "[0.1.0]: c..d");
+
+        assert_eq!(out, "# Change Log\n\n## [0.1.0] - d\n### Added\n - X\n\n[0.1.0]: c..d\n");
     }
 
     #[test]

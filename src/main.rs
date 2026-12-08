@@ -77,13 +77,12 @@ struct Cli {
     /// Assume yes for all questions
     #[arg(short = 'y', long)]
     yes: bool,
-
-    /// Behave exactly like the omgf script: main branch 'master', OMGF_* variables
-    /// and omgf config files (/etc/omgf, ~/.config/omgf)
+    /// Give the same results as omgf: main branch 'master', OMGF_* variables and
+    /// omgf config files (/etc/omgf, ~/.config/omgf)
     #[arg(long, env = "RGF_OMGF_COMPATIBLE")]
     omgf_compatible: bool,
 
-    /// Print executed git commands to stderr (always on with --omgf-compatible)
+    /// Print executed git commands to stderr
     #[arg(long, env = "RGF_TRACE")]
     trace: bool,
 
@@ -95,7 +94,7 @@ struct Cli {
     #[arg(long = "dev", value_name = "NAME", env = "RGF_DEV")]
     dev_branch: Option<String>,
 
-    /// Release branch name
+    /// Release branch name [default: release]
     #[arg(long = "release", value_name = "NAME", env = "RGF_RELEASE")]
     release_branch: Option<String>,
 
@@ -127,24 +126,19 @@ struct Cli {
     #[arg(long, env = "RGF_NO_PREFIX")]
     no_prefix: bool,
 
-    /// Command generating the version file content, run as CMD [ARGS...] MAJOR MINOR PATCH
-    /// whenever the version changes; files it modifies are committed with it
-    #[arg(long, value_name = "CMD", id = "vfgcmd", env = "RGF_VERSION_FILE_GEN_CMD")]
-    version_file_gen_cmd: Option<String>,
+    /// Script managing the project version instead of the version file: a name
+    /// from the config directories' 'version/' folder, or a path
+    #[arg(long, value_name = "NAME|PATH", env = "RGF_VERSION_SCRIPT")]
+    version_script: Option<String>,
 
-    /// Additional argument for the version file gen command (repeatable)
-    #[arg(long = "arg", value_name = "ARG", action = ArgAction::Append)]
-    version_file_gen_args: Vec<String>,
-
-    /// KEYWORD (feature, hotfix, pull, push, release) and/or branch NAME
+    /// KEYWORD (feature, hotfix, pull, push, release) and/or branch NAME; 'config'
+    /// alone opens the settings editor
     #[arg(value_name = "KEYWORD|NAME", num_args = 0..)]
     args: Vec<String>,
 }
 
 fn options(cli: Cli) -> Options {
     let compat = cli.omgf_compatible;
-
-    let prog_name = if compat { "omgf" } else { "rgf" };
 
     let color = match cli.color {
         Some(Color::Always) => ColorMode::Always,
@@ -154,7 +148,7 @@ fn options(cli: Cli) -> Options {
 
     Options {
         compat,
-        prog_name: prog_name.to_owned(),
+        prog_name: "rgf".to_owned(),
         conform: cli.conform || cli.init,
         color,
         force: cli.force,
@@ -176,25 +170,8 @@ fn options(cli: Cli) -> Options {
         changelog_file: cli.changelog,
         version_file: cli.version_file,
         no_prefix: cli.no_prefix,
-        version_file_gen_cmd: cli.version_file_gen_cmd,
-        version_file_gen_args: cli.version_file_gen_args,
+        version_script: cli.version_script,
         args: cli.args,
-    }
-}
-
-/// `$OMGF_VERNUM` overrides it, as in omgf.
-const OMGF_VERSION: &str = "2.5.4";
-
-fn print_version(compat: bool) {
-    if compat {
-        let version = match std::env::var("OMGF_VERNUM") {
-            Ok(v) => v,
-            Err(_) => OMGF_VERSION.to_owned(),
-        };
-
-        println!("omgf {version}");
-    } else {
-        println!("rgf {}", env!("CARGO_PKG_VERSION"));
     }
 }
 
@@ -202,7 +179,7 @@ fn run() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
 
     if cli.version {
-        print_version(cli.omgf_compatible);
+        println!("rgf {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
 

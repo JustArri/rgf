@@ -1,6 +1,7 @@
 use crate::{
     config::ColorMode,
     error::{Error, Result},
+    tui::{self, Confirm, Prompt, Theme},
 };
 use std::{
     env,
@@ -25,8 +26,7 @@ fn stdout_is_pipe() -> bool {
             .try_clone_to_owned()
             .map(std::fs::File::from)
             .and_then(|f| f.metadata())
-            .map(|m| m.file_type().is_fifo())
-            .unwrap_or(false)
+            .is_ok_and(|m| m.file_type().is_fifo())
     }
 
     #[cfg(not(unix))]
@@ -39,6 +39,11 @@ fn env_num(name: &str) -> Option<u16> {
     env::var(name).ok()?.trim().parse().ok()
 }
 
+/// omgf's questions start with `* `, which the TUI does not need.
+fn question(prompt: &str) -> &str {
+    prompt.strip_prefix("* ").unwrap_or(prompt)
+}
+
 pub struct Ui {
     verbose: bool,
     yes: bool,
@@ -48,6 +53,12 @@ pub struct Ui {
     lines: u16,
     stdin_tty: bool,
     stdin: io::StdinLock<'static>,
+
+    /// Questions are asked through the TUI; otherwise answers are read from
+    /// stdin line by line, as omgf does.
+    interactive: bool,
+
+    theme: Theme,
 
     /// Cursor position (0-based column, row) where the status of the running
     /// progress message is written.
@@ -62,19 +73,23 @@ impl Ui {
         let stdout_pipe = stdout_is_pipe();
         let size = crossterm::terminal::size().ok();
 
+        let colorize = match color {
+            ColorMode::Always => true,
+            ColorMode::Never => false,
+            ColorMode::Auto => !stdout_pipe && env::var_os("NO_COLOR").is_none(),
+        };
+
         Self {
             verbose,
             yes,
             stdout_pipe,
-            colorize: match color {
-                ColorMode::Always => true,
-                ColorMode::Never => false,
-                ColorMode::Auto => !stdout_pipe,
-            },
+            colorize,
             columns: env_num("COLUMNS").or(size.map(|s| s.0)).unwrap_or(80),
             lines: env_num("LINES").or(size.map(|s| s.1)).unwrap_or(24),
             stdin_tty: io::stdin().is_terminal(),
             stdin: io::stdin().lock(),
+            interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
+            theme: Theme { color: colorize },
             saved_pos: None,
             prog_name: prog_name.to_owned(),
         }
@@ -197,11 +212,37 @@ impl Ui {
         self.stdin_tty
     }
 
-    /// An empty answer means yes. When stdin is not a terminal the answer is read
-    /// from it without printing the prompt, as omgf does.
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// `--yes`: questions with a default answer are not asked.
+    pub fn assume_yes(&self) -> bool {
+        self.yes
+    }
+
+    /// Esc cancels the whole operation.
+    pub fn ask<P: Prompt>(&self, prompt: P) -> Result<P::Output> {
+        match tui::run(prompt, self.theme)? {
+            Some(answer) => Ok(answer),
+            None => Err(Error::Cancelled),
+        }
+    }
+
+    /// `None` when the user skips the question with Esc.
+    pub fn ask_optional<P: Prompt>(&self, prompt: P) -> Result<Option<P::Output>> {
+        tui::run(prompt, self.theme)
+    }
+
+    /// The answer defaults to yes. When stdin is not a terminal the answer is
+    /// read from it without printing the prompt, as omgf does.
     pub fn confirm(&mut self, prompt: &str) -> Result<bool> {
         if self.yes {
             return Ok(true);
+        }
+
+        if self.interactive {
+            return self.ask(Confirm::new(question(prompt), true));
         }
 
         let mut prompt = prompt.to_owned();
@@ -219,6 +260,28 @@ impl Ui {
                 "" | "y" | "yes" => return Ok(true),
                 "n" | "no" => return Ok(false),
                 _ => prompt = "Type YES or No".to_owned(),
+            }
+        }
+    }
+
+    /// Unlike `confirm`, `--yes` does not answer this and an empty answer means
+    /// no.
+    pub fn confirm_strict(&mut self, prompt: &str) -> Result<bool> {
+        if self.interactive {
+            return self.ask(Confirm::new(question(prompt), false));
+        }
+
+        let mut prompt = prompt.to_owned();
+
+        loop {
+            let Some(reply) = self.ask_tty(&format!("{prompt} [yes/NO] "))? else {
+                return Ok(false);
+            };
+
+            match reply.to_lowercase().as_str() {
+                "y" | "yes" => return Ok(true),
+                "" | "n" | "no" => return Ok(false),
+                _ => prompt = "Type yes or NO".to_owned(),
             }
         }
     }

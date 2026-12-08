@@ -68,6 +68,20 @@ pub fn provider(url: &str, instances: &[Instance]) -> Option<Provider> {
         .and_then(|i| Provider::from_name(&i.provider))
 }
 
+/// Whether the service is known, including instances configured as having
+/// none.
+pub fn is_known(url: &str, instances: &[Instance]) -> bool {
+    provider(url, instances).is_some() || instances.iter().any(|i| contains_nc(url, &i.uri))
+}
+
+/// `github.com/a/b` -> `github.com`
+pub fn host(url: &str) -> &str {
+    match url.split_once('/') {
+        Some((host, _)) => host,
+        None => url,
+    }
+}
+
 /// Shell `cut -d/ -f<from>-<to>`: a line without the delimiter is returned whole.
 fn cut_fields(s: &str, from: usize, to: Option<usize>) -> String {
     if !s.contains('/') {

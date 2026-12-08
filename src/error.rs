@@ -59,6 +59,15 @@ pub enum Error {
     #[error("operation declined")]
     Declined,
 
+    #[error("cancelled")]
+    Cancelled,
+
+    #[error("interrupted")]
+    Interrupted,
+
+    #[error("version script '{}' from .rgf.toml was not approved; use --version-script to choose another", .0.display())]
+    UntrustedScript(PathBuf),
+
     #[error("{0}")]
     Usage(String),
 
@@ -113,11 +122,5 @@ impl Error {
 
     pub fn exit_code(&self) -> u8 {
         self.kind().code()
-    }
-
-    /// omgf prints no specific message when a git command fails (git already
-    /// reported it) or when the user declines a question.
-    pub fn is_silent_in_compat(&self) -> bool {
-        matches!(self, Error::GitFailed { .. } | Error::Declined)
     }
 }
