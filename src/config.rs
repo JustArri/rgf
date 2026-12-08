@@ -357,7 +357,9 @@ impl Settings {
                     match committed_repo_config(&dev) {
                         Some(content) => {
                             let file = toml::from_str(&content).map_err(|e| {
-                                Error::Usage(format!("{REPO_CONFIG_FILE} committed in the repository: {e}"))
+                                Error::Usage(format!(
+                                    "{REPO_CONFIG_FILE} committed in the repository: {e}"
+                                ))
                             })?;
 
                             Some((root, file))
