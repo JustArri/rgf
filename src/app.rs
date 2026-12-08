@@ -1,14 +1,19 @@
 use crate::{
     changelog::{self, Entry},
-    config::Settings,
+    config::{self, REPO_CONFIG_FILE, Settings},
+    config_editor, config_file,
     error::{Error, Result},
     git::{self, Git},
+    trust,
+    tui::{ChangelogForm, Choice, Input, Select},
     ui::{Status, Ui},
-    url,
+    url::{self, Instance},
     version::{self, RepoVersion},
+    version_source::VersionSource,
 };
 use regex::Regex;
-use std::{env, fs, path::Path, process::Command};
+use std::{env, fs, path::Path};
+use toml_edit::DocumentMut;
 
 const REFSHEADS: &str = "refs/heads";
 const PR_SUFFIX: &str = " (push and get pull request URL)";
@@ -42,6 +47,25 @@ impl Keyword {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    StartFeature,
+    StartHotfix,
+    FinishFeature,
+    CreateRelease,
+    MergeRelease,
+    FinishRelease,
+    FinishHotfix,
+    Pull,
+    Push,
+    SwitchTo(String),
+}
+
+enum BranchChoice {
+    New(String),
+    Existing(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BranchKind {
     /// Detached HEAD, the main branch or a stable branch (`vX.Y`).
@@ -59,6 +83,37 @@ fn eq_nc(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// For the branch name input; `name` includes the prefix.
+fn validate_new_branch(name: &str, prefix: &str) -> std::result::Result<(), String> {
+    if name.len() <= prefix.len() {
+        return Err("Type a name".to_owned());
+    }
+
+    let git = Git::new(false);
+
+    let valid = match git.quiet(&["check-ref-format", "--branch", name]) {
+        Ok(out) => out.success,
+        Err(_) => false,
+    };
+
+    if !valid {
+        return Err(format!("'{name}' is not a valid branch name"));
+    }
+
+    let refname = format!("{REFSHEADS}/{name}");
+
+    let exists = match git.quiet(&["rev-parse", "--verify", "--quiet", &refname]) {
+        Ok(out) => out.success,
+        Err(_) => false,
+    };
+
+    if exists {
+        return Err(format!("Branch '{name}' already exists"));
+    }
+
+    Ok(())
+}
+
 fn user_name() -> Result<String> {
     match whoami::username() {
         Ok(name) => Ok(name.to_lowercase()),
@@ -66,12 +121,13 @@ fn user_name() -> Result<String> {
     }
 }
 
-/// Places where omgf behaves oddly are kept only in compat mode and are marked
-/// `compat:`.
+/// Compat mode changes only where settings come from; omgf's quirks are fixed in
+/// both modes.
 pub struct App {
     s: Settings,
     git: Git,
     ui: Ui,
+    source: VersionSource,
     ver: RepoVersion,
 
     /// Stable branch of the current version (`vX.Y`), `$master` in omgf.
@@ -87,8 +143,11 @@ pub struct App {
 
     par_name: Option<String>,
 
-    /// Command name shown in the `--what-now` hints.
-    script_name: String,
+    /// The user already chose the action in the menu, so its confirmation is
+    /// not asked again.
+    preconfirmed: bool,
+
+    provider_asked: bool,
 }
 
 impl App {
@@ -96,23 +155,28 @@ impl App {
         let opts = &settings.opts;
 
         let ui = Ui::new(opts.verbose, opts.yes, opts.color, &opts.prog_name);
-        let git = Git::new(opts.compat || opts.trace);
-
-        let script_name = if opts.compat { "omgf".to_owned() } else { opts.prog_name.clone() };
+        let git = Git::new(opts.trace);
 
         let stable = format!("{}0.0", settings.prefix);
+
+        let source = match &settings.version_script {
+            Some(script) => VersionSource::Script(script.clone()),
+            None => VersionSource::File(settings.version_file.clone()),
+        };
 
         Self {
             s: settings,
             git,
             ui,
+            source,
             ver: RepoVersion::default(),
             stable,
             branch: String::new(),
             stashed: false,
             par_kw: None,
             par_name: None,
-            script_name,
+            preconfirmed: false,
+            provider_asked: false,
         }
     }
 
@@ -121,10 +185,11 @@ impl App {
     }
 
     pub fn print_error(&self, err: &Error) {
-        let silent = self.compat() && err.is_silent_in_compat();
+        self.ui.err(&err.to_string());
 
-        if !silent {
-            self.ui.err(&err.to_string());
+        // the user stopped rgf, nothing went wrong
+        if matches!(err, Error::Cancelled | Error::Interrupted) {
+            return;
         }
 
         if let Some(summary) = err.kind().summary() {
@@ -133,14 +198,131 @@ impl App {
     }
 
     pub fn run(&mut self) -> Result<()> {
+        // `rgf feature config` still starts a feature named 'config'
+        if !self.compat() && self.s.opts.args == ["config"] {
+            if !self.ui.interactive() {
+                return Err(Error::Usage("'config' needs a terminal".to_owned()));
+            }
+
+            return config_editor::edit(&mut self.ui);
+        }
+
+        let repo_config = self.ask_init()?;
+
+        self.approve_version_script()?;
+
         if self.s.opts.dry_run {
             return self.what_now();
         }
 
         self.validate()?;
-        self.process()?;
+
+        // cancelling leaves the repository as it was, local changes included
+        if let Err(e) = self.process() {
+            if matches!(e, Error::Cancelled | Error::Interrupted) {
+                self.stash_pop()?;
+            }
+
+            return Err(e);
+        }
+
+        if let Some(doc) = repo_config {
+            self.save_repo_config(&doc)?;
+        }
+
         self.stash_pop()?;
         self.what_now()
+    }
+
+    /// `--init` in a terminal asks for the repository's settings. They are used
+    /// right away; `.rgf.toml` is written once the repository is set up, so the
+    /// working tree is clean while rgf checks it.
+    fn ask_init(&mut self) -> Result<Option<DocumentMut>> {
+        let opts = &self.s.opts;
+
+        if !opts.init || opts.compat || !self.ui.interactive() || self.ui.assume_yes() {
+            return Ok(None);
+        }
+
+        let root = match config::repo_root() {
+            Some(root) => root,
+            None => env::current_dir().map_err(|e| Error::io(".", e))?,
+        };
+
+        let existing = config_file::read(&root.join(REPO_CONFIG_FILE))?;
+        let doc = config_editor::ask_init(&self.ui, &self.s, &root, existing)?;
+
+        self.s = Settings::resolve_with_repo_config(self.s.opts.clone(), &doc.to_string())?;
+        self.stable = format!("{}0.0", self.s.prefix);
+
+        self.source = match &self.s.version_script {
+            Some(script) => VersionSource::Script(script.clone()),
+            None => VersionSource::File(self.s.version_file.clone()),
+        };
+
+        // the user has just chosen the script
+        if let Some(script) = &self.s.version_script
+            && self.s.version_script_from_repo
+            && !trust::is_trusted(script)?
+        {
+            trust::trust(script)?;
+        }
+
+        Ok(Some(doc))
+    }
+
+    /// Runs in the repository root, after `--init` set the repository up. The
+    /// settings are committed to dev: a commit on the main branch would move
+    /// it past its release tag. Branches without the file read dev's copy.
+    fn save_repo_config(&mut self, doc: &DocumentMut) -> Result<()> {
+        let path = Path::new(REPO_CONFIG_FILE);
+        let content = doc.to_string();
+
+        let prev = self.current_branch()?;
+        let dev = self.s.dev_branch.clone();
+
+        self.checkout(&[&dev])?;
+
+        let existed = path.is_file();
+
+        let old = fs::read_to_string(path).unwrap_or_default();
+
+        if content == old {
+            return self.checkout(&[&prev]);
+        }
+
+        let msg = if existed {
+            format!("Update {REPO_CONFIG_FILE}")
+        } else {
+            format!("Add {REPO_CONFIG_FILE}")
+        };
+
+        self.ui.msg_start(&msg);
+
+        config_file::write(path, doc)?;
+
+        self.git.run(&["add", REPO_CONFIG_FILE])?;
+        self.git.run(&["commit", "-m", &msg])?;
+
+        self.ui.msg_end(Status::Done);
+
+        self.checkout(&[&prev])
+    }
+
+    fn approve_version_script(&mut self) -> Result<()> {
+        let Some(script) = self.s.version_script.clone() else { return Ok(()) };
+
+        if !self.s.version_script_from_repo || trust::is_trusted(&script)? {
+            return Ok(());
+        }
+
+        let msg = format!("* Allow version script '{}' from .rgf.toml?", script.display());
+
+        if !self.ui.confirm_strict(&msg)? {
+            return Err(Error::UntrustedScript(script));
+        }
+
+        trust::trust(&script)
     }
 
     fn current_branch(&self) -> Result<String> {
@@ -245,8 +427,7 @@ impl App {
 
         let out = self.git.output(&["branch", name, &to])?;
 
-        // compat: the script ignores the failure
-        if !out.success && !self.compat() {
+        if !out.success {
             return Err(Error::GitFailed { args: format!("branch {name} {to}") });
         }
 
@@ -267,7 +448,7 @@ impl App {
         let out = self.git.quiet(&["ls-remote", "--heads", &self.s.origin])?;
 
         // offline: fall back to remote-tracking branches
-        if !out.success && !self.compat() {
+        if !out.success {
             let tracking = format!("refs/remotes/{}/{name}", self.s.origin);
             let out = self.git.quiet(&["show-ref", "--verify", "--quiet", &tracking])?;
 
@@ -312,11 +493,6 @@ impl App {
     }
 
     fn repo_exists(&self) -> bool {
-        // compat: only a `.git` directory in the current directory counts
-        if self.compat() {
-            return Path::new(".git").is_dir();
-        }
-
         match self.git.quiet(&["rev-parse", "--git-dir"]) {
             Ok(out) => out.success,
             Err(_) => false,
@@ -469,58 +645,32 @@ impl App {
         }
     }
 
-    /// With a version file generator command configured, it is run as
-    /// `CMD [ARGS...] MAJOR MINOR PATCH` and its output, when not empty, becomes
-    /// the file content. Files the command changes are committed together with
-    /// the version file, because commits use `-a`.
-    fn write_version(&self, ver: &str) -> Result<()> {
-        let mut content = format!("{ver}\n");
-
-        let Some(cmd) = &self.s.opts.version_file_gen_cmd else {
-            return Self::write_file(&self.s.version_file, &content);
-        };
-
-        // the command gets numbers, an unparsable version is written as it is
-        let Ok(v) = version::parse_version_file(ver) else {
-            return Self::write_file(&self.s.version_file, &content);
-        };
-
-        let result = Command::new(cmd)
-            .args(&self.s.opts.version_file_gen_args)
-            .args([v.major.to_string(), v.minor.to_string(), v.patch.to_string()])
-            .output();
-
-        let out = match result {
-            Ok(out) => out,
-            Err(e) => return Err(Error::CommandSpawn { cmd: cmd.clone(), source: e }),
-        };
-
-        eprint!("{}", String::from_utf8_lossy(&out.stderr));
-
-        if !out.status.success() {
-            return Err(Error::CommandFailed(cmd.clone()));
+    /// Name of the version in commit messages: the version file, or "version"
+    /// when a script manages it.
+    fn version_label(&self) -> String {
+        match self.source.file() {
+            Some(path) => path.to_owned(),
+            None => "version".to_owned(),
         }
-
-        let text = String::from_utf8_lossy(&out.stdout);
-
-        if !text.trim().is_empty() {
-            content = format!("{}\n", text.trim());
-        }
-
-        Self::write_file(&self.s.version_file, &content)
     }
 
     fn load_version(&mut self) -> Result<()> {
-        let path = self.s.version_file.clone();
-
-        if !Path::new(&path).is_file() {
+        let Some(content) = self.source.read()? else {
             return Err(Error::not_conform("Version file not found"));
-        }
+        };
 
-        let content = Self::read_file(&path)?;
+        let from_script = self.source.file().is_none();
 
         self.ver = match version::parse_version_file(&content) {
             Ok(v) => v,
+
+            Err(_) if from_script => {
+                let output = content.trim();
+
+                return Err(Error::failed(format!(
+                    "Version script printed '{output}', expected MAJOR.MINOR.PATCH"
+                )));
+            }
 
             Err(version::VersionFileError::Empty) => {
                 return Err(Error::not_conform("Version file is empty"));
@@ -602,15 +752,13 @@ impl App {
         let conform = self.s.opts.conform;
 
         // rgf works from the repository root, wherever it is started
-        if !self.compat() {
-            let out = self.git.quiet(&["rev-parse", "--show-toplevel"])?;
+        let out = self.git.quiet(&["rev-parse", "--show-toplevel"])?;
 
-            if out.success {
-                let root = out.trimmed().to_owned();
+        if out.success {
+            let root = out.trimmed().to_owned();
 
-                if let Err(e) = env::set_current_dir(&root) {
-                    return Err(Error::io(root, e));
-                }
+            if let Err(e) = env::set_current_dir(&root) {
+                return Err(Error::io(root, e));
             }
         }
 
@@ -622,11 +770,8 @@ impl App {
             self.ui.msg_start("Initializing git repository");
             self.git.run(&["init"])?;
 
-            // compat: the initial branch is whatever git defaults to
-            if !self.compat() {
-                let head = format!("{REFSHEADS}/{}", self.s.main_branch);
-                self.git.run(&["symbolic-ref", "HEAD", &head])?;
-            }
+            let head = format!("{REFSHEADS}/{}", self.s.main_branch);
+            self.git.run(&["symbolic-ref", "HEAD", &head])?;
 
             self.ui.msg_end(Status::Done);
         }
@@ -676,12 +821,12 @@ impl App {
     }
 
     fn validate_files(&mut self) -> Result<()> {
-        let version_file = self.s.version_file.clone();
-
-        if self.file_needs_init(&version_file, false)? {
+        if let Some(version_file) = self.source.file().map(str::to_owned)
+            && self.file_needs_init(&version_file, false)?
+        {
             self.ui.msg_start(&format!("Initializing '{version_file}' file"));
 
-            let written = self.write_version("0.0.0");
+            let written = self.source.write("0.0.0");
             self.commit_init_file(&version_file, written)?;
 
             self.ui.msg_end(Status::Done);
@@ -704,14 +849,6 @@ impl App {
 
     /// The main and stable branches must have the current version tag on HEAD.
     fn validate_main_tag(&mut self, branch: &str) -> Result<()> {
-        // compat: debug output of the original script
-        if self.compat() {
-            self.ui.out(&format!(
-                "validate_{}_tag: {} | {}\n",
-                self.s.main_branch, self.stable, self.ver.patch
-            ));
-        }
-
         let on_stable = eq_nc(branch, &self.s.main_branch) || eq_nc(branch, &self.stable);
 
         if !on_stable {
@@ -755,10 +892,7 @@ impl App {
                 return Err(Error::not_conform(format!("Missing branch '{dev}'")));
             }
 
-            // compat: the script always creates a branch named 'dev'
-            let name = if self.compat() { "dev".to_owned() } else { dev.clone() };
-
-            self.create_branch(&name, &main)?;
+            self.create_branch(&dev, &main)?;
         }
 
         let last_change = self.main_last_change()?;
@@ -771,18 +905,11 @@ impl App {
         let mut merged = false;
 
         for line in out.text.lines() {
-            // compat: any branch containing the name as a substring counts
-            if self.compat() {
-                if line.contains(&dev) {
-                    merged = true;
-                }
-            } else {
-                // lines are `* name` or `  name`
-                let name = line.get(2..).unwrap_or("").trim();
+            // lines are `* name` or `  name`
+            let name = line.get(2..).unwrap_or("").trim();
 
-                if name == dev {
-                    merged = true;
-                }
+            if name == dev {
+                merged = true;
             }
         }
 
@@ -945,10 +1072,6 @@ impl App {
         self.prefix_branch(&self.s.hotfix_prefix, &user_name()?)
     }
 
-    fn user_feature_branch(&self) -> Result<String> {
-        self.prefix_branch(&self.s.feature_prefix, &user_name()?)
-    }
-
     fn process(&mut self) -> Result<()> {
         if self.s.opts.init {
             let dev = self.s.dev_branch.clone();
@@ -958,46 +1081,213 @@ impl App {
         match (self.par_kw.clone(), self.par_name.clone()) {
             (None, None) => self.process_branch(),
             (Some((keyword, _)), None) => self.process_keyword(keyword),
-            (keyword, Some(name)) => self.process_name(keyword, &name),
+            (keyword, Some(name)) => self.process_name(keyword.map(|(k, _)| k), &name),
         }
     }
 
-    /// No arguments: the action depends on the current branch.
+    /// No arguments: the action depends on the current branch. In a terminal the
+    /// user picks it from a menu with that action preselected.
     fn process_branch(&mut self) -> Result<()> {
         let branch = self.branch.clone();
+        let kind = self.classify(&branch);
 
-        match self.classify(&branch) {
-            BranchKind::Stable => {
-                let name = self.user_hotfix_branch()?;
-                self.hotfix(&name, None)
-            }
+        if self.ui.interactive() && !self.ui.assume_yes() {
+            let action = self.ask_action(kind)?;
 
-            BranchKind::Dev => {
-                let name = self.user_feature_branch()?;
-                self.feature(&name)
-            }
+            self.preconfirmed = matches!(
+                action,
+                Action::FinishFeature
+                    | Action::MergeRelease
+                    | Action::FinishRelease
+                    | Action::FinishHotfix
+            );
 
-            BranchKind::Feature => self.merge_feature(),
-            BranchKind::Release => self.merge_release(),
-            BranchKind::Hotfix => self.merge_hotfix(),
+            let result = self.run_action(action);
+            self.preconfirmed = false;
+
+            return result;
+        }
+
+        let action = match kind {
+            BranchKind::Stable => Action::StartHotfix,
+            BranchKind::Dev => Action::StartFeature,
+            BranchKind::Feature => Action::FinishFeature,
+            BranchKind::Release => Action::MergeRelease,
+            BranchKind::Hotfix => Action::FinishHotfix,
 
             BranchKind::Unknown => {
-                Err(Error::failed(format!("Current branch '{branch}' is not recognized")))
+                return Err(Error::failed(format!("Current branch '{branch}' is not recognized")));
+            }
+        };
+
+        self.run_action(action)
+    }
+
+    fn ask_action(&mut self, kind: BranchKind) -> Result<Action> {
+        let branch = self.branch.clone();
+        let dev = self.s.dev_branch.clone();
+        let main = self.s.main_branch.clone();
+        let release = self.s.release_branch.clone();
+        let pr = self.s.opts.request;
+
+        let merge_detail = |into: &str| {
+            if pr {
+                format!("push and get a pull request URL for '{into}'")
+            } else {
+                format!("into '{into}'")
+            }
+        };
+
+        let mut choices = match kind {
+            BranchKind::Stable => vec![
+                Choice::new("Start a hotfix", Action::StartHotfix)
+                    .detail(format!("from the latest {} tag", self.stable)),
+                Choice::new(format!("Switch to '{dev}'"), Action::SwitchTo(dev.clone())),
+            ],
+
+            BranchKind::Dev => vec![
+                Choice::new("Start a feature", Action::StartFeature)
+                    .detail("new branch or one in progress"),
+                Choice::new("Create a release", Action::CreateRelease)
+                    .detail(format!("branch '{release}' from '{dev}'")),
+            ],
+
+            BranchKind::Feature => vec![
+                Choice::new(format!("Finish feature '{branch}'"), Action::FinishFeature)
+                    .detail(merge_detail(&dev)),
+                Choice::new("Start another feature", Action::StartFeature),
+                Choice::new(format!("Switch to '{dev}'"), Action::SwitchTo(dev.clone())),
+            ],
+
+            BranchKind::Release => vec![
+                Choice::new(format!("Merge '{release}' into '{dev}'"), Action::MergeRelease)
+                    .detail("keeps the release open"),
+                Choice::new("Finish the release", Action::FinishRelease)
+                    .detail("stable branch, tag and merge into main"),
+            ],
+
+            BranchKind::Hotfix => vec![
+                Choice::new(format!("Finish hotfix '{branch}'"), Action::FinishHotfix)
+                    .detail(merge_detail(&self.stable)),
+            ],
+
+            BranchKind::Unknown => vec![
+                Choice::new(format!("Switch to '{dev}'"), Action::SwitchTo(dev.clone())),
+                Choice::new(format!("Switch to '{main}'"), Action::SwitchTo(main.clone())),
+            ],
+        };
+
+        choices.push(Choice::new("Pull", Action::Pull).detail("fetch branches and tags"));
+        choices.push(Choice::new("Push", Action::Push).detail("push branches and tags"));
+
+        let question = format!("What do you want to do on '{branch}'?");
+
+        self.ui.ask(Select::new(&question, choices))
+    }
+
+    fn run_action(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::StartFeature => self.start_feature(),
+            Action::StartHotfix => self.start_hotfix(),
+            Action::FinishFeature => self.merge_feature(),
+            Action::CreateRelease => self.release(),
+            Action::MergeRelease => self.merge_release(),
+            Action::FinishRelease => self.release_release(),
+            Action::FinishHotfix => self.merge_hotfix(),
+            Action::Pull => self.pull(),
+            Action::Push => self.push_all(),
+            Action::SwitchTo(branch) => self.checkout_branch(&branch),
+        }
+    }
+
+    /// Confirmation of an action the user may already have chosen in the menu.
+    fn confirm_action(&mut self, msg: &str) -> Result<bool> {
+        if self.preconfirmed {
+            self.preconfirmed = false;
+            return Ok(true);
+        }
+
+        self.ui.confirm(msg)
+    }
+
+    fn start_feature(&mut self) -> Result<()> {
+        let prefix = self.s.feature_prefix.clone();
+
+        let result = match self.ask_branch(&prefix, "feature")? {
+            BranchChoice::Existing(branch) => self.checkout_branch(&branch),
+            BranchChoice::New(branch) => self.feature(&branch),
+        };
+
+        self.preconfirmed = false;
+
+        result
+    }
+
+    fn start_hotfix(&mut self) -> Result<()> {
+        let prefix = self.s.hotfix_prefix.clone();
+
+        let result = match self.ask_branch(&prefix, "hotfix")? {
+            BranchChoice::Existing(branch) => self.checkout_branch(&branch),
+            BranchChoice::New(branch) => self.hotfix(&branch, None),
+        };
+
+        self.preconfirmed = false;
+
+        result
+    }
+
+    fn prefixed_branches(&self, prefix: &str) -> Result<Vec<String>> {
+        let pattern = format!("{REFSHEADS}/{prefix}-*");
+        let out = self.git.quiet(&["for-each-ref", "--format=%(refname:short)", &pattern])?;
+
+        Ok(out.text.lines().map(str::to_owned).collect())
+    }
+
+    /// Without a terminal (or with `--yes`) it is a new branch named after the
+    /// user, as in omgf.
+    fn ask_branch(&mut self, prefix: &str, kind: &str) -> Result<BranchChoice> {
+        let default = self.prefix_branch(prefix, "")?;
+
+        if !self.ui.interactive() || self.ui.assume_yes() {
+            return Ok(BranchChoice::New(default));
+        }
+
+        let existing = self.prefixed_branches(prefix)?;
+
+        if !existing.is_empty() {
+            let mut choices = vec![Choice::new(format!("New {kind} branch"), None)];
+
+            for branch in existing {
+                choices.push(Choice::new(branch.clone(), Some(branch)).detail("continue"));
+            }
+
+            let question = format!("Start a new {kind} or continue one?");
+
+            if let Some(branch) = self.ui.ask(Select::new(&question, choices))? {
+                return Ok(BranchChoice::Existing(branch));
             }
         }
+
+        let dashed = format!("{prefix}-");
+        let initial = default.strip_prefix(&dashed).unwrap_or(&default).to_owned();
+        let question = format!("Name of the new {kind} branch");
+
+        let input = Input::new(&question, &initial)
+            .prefix(&dashed)
+            .validate(move |name| validate_new_branch(name, &dashed));
+
+        let branch = self.ui.ask(input)?;
+
+        // the name was just typed, asking to create it again would be noise
+        self.preconfirmed = true;
+
+        Ok(BranchChoice::New(branch))
     }
 
     fn process_keyword(&mut self, keyword: Keyword) -> Result<()> {
         match keyword {
-            Keyword::Hotfix => {
-                let name = self.user_hotfix_branch()?;
-                self.hotfix(&name, None)
-            }
-
-            Keyword::Feature => {
-                let name = self.user_feature_branch()?;
-                self.feature(&name)
-            }
+            Keyword::Hotfix => self.start_hotfix(),
+            Keyword::Feature => self.start_feature(),
 
             Keyword::Release => {
                 if eq_nc(&self.branch, &self.s.release_branch) {
@@ -1014,9 +1304,9 @@ impl App {
 
     /// A branch name was given; without a keyword the current branch decides
     /// between hotfix and feature.
-    fn process_name(&mut self, keyword: Option<(Keyword, String)>, name: &str) -> Result<()> {
+    fn process_name(&mut self, keyword: Option<Keyword>, name: &str) -> Result<()> {
         let keyword = match keyword {
-            Some((keyword, _)) => keyword,
+            Some(keyword) => keyword,
 
             None => match self.classify(&self.branch) {
                 BranchKind::Stable | BranchKind::Release | BranchKind::Hotfix => Keyword::Hotfix,
@@ -1075,7 +1365,7 @@ impl App {
         };
 
         if !self.ui.confirm(&msg)? {
-            // compat: the script fails with a generic error
+            // compat: omgf exits with an error, which scripts may rely on
             if self.compat() {
                 return Err(Error::Declined);
             }
@@ -1148,22 +1438,18 @@ impl App {
             )));
         }
 
-        if !confirmed {
-            let msg = format!("* Create branch '{release}' from current HEAD?");
+        let question = format!("* Create branch '{release}' from current HEAD?");
 
-            if !self.ui.confirm(&msg)? {
-                return Ok(());
-            }
-        }
+        // the question was already asked when switching to the dev branch
+        let question = if confirmed { None } else { Some(question.as_str()) };
 
-        let created = self.checkout_new_branch(&release);
+        let Some(major) = self.ask_release_kind(question)? else {
+            return Ok(());
+        };
 
-        // compat: the script ignores the failure
-        if !self.compat() {
-            created?;
-        }
+        self.checkout_new_branch(&release)?;
 
-        if self.s.opts.major {
+        if major {
             self.ver.major += 1;
             self.ver.minor = 0;
         } else {
@@ -1177,6 +1463,47 @@ impl App {
         self.update_changelog_header()
     }
 
+    /// Whether the release is a major one, `None` when the user declines.
+    /// Without a terminal `--major` decides.
+    fn ask_release_kind(&mut self, question: Option<&str>) -> Result<Option<bool>> {
+        let major = self.s.opts.major;
+
+        if !self.ui.interactive() || self.ui.assume_yes() {
+            let Some(question) = question else {
+                return Ok(Some(major));
+            };
+
+            if self.confirm_action(question)? {
+                return Ok(Some(major));
+            }
+
+            return Ok(None);
+        }
+
+        let v = self.ver;
+        let next_minor = format!("{}.{}.0", v.major, v.minor + 1);
+        let next_major = format!("{}.0.0", v.major + 1);
+
+        let mut choices = vec![
+            Choice::new("Minor release", Some(false)).detail(format!("{v} → {next_minor}")),
+            Choice::new("Major release", Some(true)).detail(format!("{v} → {next_major}")),
+        ];
+
+        let title = match question {
+            Some(question) => {
+                choices.push(Choice::new("Cancel", None));
+                question.strip_prefix("* ").unwrap_or(question).to_owned()
+            }
+
+            None => "Which release is it?".to_owned(),
+        };
+
+        // index into [minor, major]
+        let default = usize::from(major);
+
+        self.ui.ask(Select::new(&title, choices).default_index(default))
+    }
+
     fn feature(&mut self, name: &str) -> Result<()> {
         if self.branch_exists(name)? {
             self.confirm_checkout(name, None)?;
@@ -1185,7 +1512,7 @@ impl App {
 
         let msg = format!("* Create branch '{name}' from branch '{}'?", self.s.dev_branch);
 
-        if !self.ui.confirm(&msg)? {
+        if !self.confirm_action(&msg)? {
             return Ok(());
         }
 
@@ -1194,11 +1521,6 @@ impl App {
 
     /// Whether HEAD is the current stable tag.
     fn hotfixable(&self) -> bool {
-        // compat: the script's check never succeeds
-        if self.compat() {
-            return false;
-        }
-
         match self.commits_differ(&self.stable_tag(), "HEAD", true) {
             Ok(differ) => !differ,
             Err(_) => false,
@@ -1244,7 +1566,7 @@ impl App {
             return Ok(());
         }
 
-        if !self.ui.confirm(&format!("* Create hotfix '{hotfix_name}' from '{to}'?"))? {
+        if !self.confirm_action(&format!("* Create hotfix '{hotfix_name}' from '{to}'?"))? {
             return Ok(());
         }
 
@@ -1280,7 +1602,7 @@ impl App {
         let msg =
             format!("* Merge '{}' branch into '{}'?", self.s.release_branch, self.s.dev_branch);
 
-        if !self.ui.confirm(&msg)? {
+        if !self.confirm_action(&msg)? {
             return Ok(());
         }
 
@@ -1298,7 +1620,7 @@ impl App {
     fn release_release(&mut self) -> Result<()> {
         let msg = format!("* Create stable branch from release{}?", self.pr_suffix());
 
-        if !self.ui.confirm(&msg)? {
+        if !self.confirm_action(&msg)? {
             return Ok(());
         }
 
@@ -1320,7 +1642,47 @@ impl App {
         self.checkout(&[&dev])
     }
 
+    /// Asks which service hosts the origin remote when it is not recognized, so
+    /// compare and pull request links can be written. The answer is saved in
+    /// the user's config; omgf's config is never changed.
+    fn ensure_provider(&mut self) -> Result<()> {
+        if self.provider_asked || self.compat() || !self.ui.interactive() || self.ui.assume_yes() {
+            return Ok(());
+        }
+
+        self.provider_asked = true;
+
+        let remote = self.remote_url(&self.s.origin)?;
+
+        if remote.is_empty() || url::is_known(&remote, &self.s.instances) {
+            return Ok(());
+        }
+
+        let host = url::host(&remote).to_owned();
+
+        let choices = vec![
+            Choice::new("GitHub", "github"),
+            Choice::new("GitLab", "gitlab"),
+            Choice::new("Bitbucket", "bitbucket"),
+            Choice::new("None of them", "none").detail("write plain ranges like main..dev"),
+        ];
+
+        let question = format!("Which service hosts {host}? It decides the style of compare links");
+
+        let Some(provider) = self.ui.ask_optional(Select::new(&question, choices))? else {
+            return Ok(());
+        };
+
+        let path = config_file::remember_instance(&host, provider)?;
+
+        self.ui.sayln(&format!("  saved in {}", path.display()));
+        self.s.instances.push(Instance { uri: host, provider: provider.to_owned() });
+
+        Ok(())
+    }
+
     fn update_changelog_header(&mut self) -> Result<()> {
+        self.ensure_provider()?;
         self.ui.msg_start("Updating version history header");
 
         let v = self.ver;
@@ -1370,11 +1732,54 @@ impl App {
         let path = &self.s.changelog_file;
         let content = Self::read_file(path)?;
 
-        Self::write_file(path, &changelog::write_line(&content, keyword, message, &compare))
+        let updated = changelog::write_line(&content, keyword, message, &compare);
+
+        Self::write_file(path, &updated)
     }
 
     /// Asks the user for changelog entries and commits them.
-    fn update_changelog(&mut self, default: usize) -> Result<()> {
+    /// Asked before anything is merged, so cancelling the form leaves the
+    /// repository untouched.
+    fn changelog_entries(&mut self, default: usize) -> Result<Vec<(usize, String)>> {
+        if self.ui.interactive() {
+            self.ensure_provider()?;
+            self.ask_changelog_entries(default)
+        } else {
+            self.read_changelog_entries(default)
+        }
+    }
+
+    fn update_changelog(&mut self, entries: Vec<(usize, String)>) -> Result<()> {
+        for (keyword, message) in entries {
+            self.write_changelog_line(keyword, &message)?;
+        }
+
+        self.ui.msg_start("Updating version history");
+
+        if self.status_empty(true)? {
+            self.ui.msg_end(Status::Skip);
+            return Ok(());
+        }
+
+        self.commit_all(&format!("Update {}", self.s.changelog_file))?;
+        self.ui.msg_end(Status::Done);
+
+        Ok(())
+    }
+
+    fn ask_changelog_entries(&mut self, default: usize) -> Result<Vec<(usize, String)>> {
+        let branch = self.branch.clone();
+        let range = format!("{}..{branch}", self.s.dev_branch);
+        let log = self.git.quiet(&["log", &range, "--pretty=format:%h %s"])?;
+
+        let commits = log.text.lines().map(str::to_owned).collect();
+        let question = format!("Changelog entries for '{branch}' ({})", self.s.changelog_file);
+
+        self.ui.ask(ChangelogForm::new(&question, commits, default))
+    }
+
+    /// omgf's way: `Keyword: Message` lines until an empty line.
+    fn read_changelog_entries(&mut self, default: usize) -> Result<Vec<(usize, String)>> {
         let branch = self.branch.clone();
         let range = format!("{}..{branch}", self.s.dev_branch);
         let commits = self.git.output(&["log", &range, "--pretty=format:*   %h %s"])?;
@@ -1397,6 +1802,8 @@ impl App {
             self.ui.sayln("Type \"Keyword: Message\", empty line to end:");
         }
 
+        let mut entries = Vec::new();
+
         while let Some(line) = self.ui.read_line()? {
             // shell `read` strips surrounding whitespace
             let line = line.trim_matches([' ', '\t']);
@@ -1407,21 +1814,11 @@ impl App {
 
             match changelog::parse_entry(line, default) {
                 Entry::InvalidKeyword(k) => self.ui.sayln(&format!("'{k}' is not a valid keyword")),
-                Entry::Line(keyword, msg) => self.write_changelog_line(keyword, &msg)?,
+                Entry::Line(keyword, msg) => entries.push((keyword, msg)),
             }
         }
 
-        self.ui.msg_start("Updating version history");
-
-        if self.status_empty(true)? {
-            self.ui.msg_end(Status::Skip);
-            return Ok(());
-        }
-
-        self.commit_all(&format!("Update {}", self.s.changelog_file))?;
-        self.ui.msg_end(Status::Done);
-
-        Ok(())
+        Ok(entries)
     }
 
     fn merge_feature(&mut self) -> Result<()> {
@@ -1436,12 +1833,14 @@ impl App {
 
         let msg = format!("* Merge feature '{branch}' into '{dev}'{}?", self.pr_suffix());
 
-        if !self.ui.confirm(&msg)? {
+        if !self.confirm_action(&msg)? {
             return Ok(());
         }
 
+        let entries = self.changelog_entries(changelog::FEATURE_KEYWORD)?;
+
         self.merge_branches(&dev, &branch, false)?;
-        self.update_changelog(changelog::FEATURE_KEYWORD)?;
+        self.update_changelog(entries)?;
 
         if self.s.opts.request {
             return self.request(&dev);
@@ -1454,17 +1853,15 @@ impl App {
 
     /// Takes over the version of `from` and merges `from` into the current branch.
     fn prepare_to_merge(&mut self, from: &str) -> Result<()> {
-        let version_file = self.s.version_file.clone();
-        let spec = format!("{from}:{version_file}");
-        let ver = self.git.output(&["show", &spec])?.trimmed().to_owned();
+        let ver = self.source.read_at(&self.git, from)?;
 
         self.ui.msg_start(&format!("Updating version number from '{from}'"));
 
         if ver == self.ver.to_string() {
             self.ui.msg_end(Status::Skip);
         } else {
-            self.write_version(&ver)?;
-            self.commit_all(&format!("Update {version_file} from '{from}'"))?;
+            self.source.write(&ver)?;
+            self.commit_all(&format!("Update {} from '{from}'", self.version_label()))?;
             self.ui.msg_end(Status::Done);
         }
 
@@ -1479,7 +1876,7 @@ impl App {
         let v = self.ver.to_string();
 
         self.ui.msg_start(&format!("Increment version number to '{v}'"));
-        self.write_version(&v)?;
+        self.source.write(&v)?;
         self.commit_all("Increment version number")?;
         self.ui.msg_end(Status::Done);
 
@@ -1495,17 +1892,19 @@ impl App {
 
         let msg = format!("* Merge hotfix into {into} and '{dev}'{}?", self.pr_suffix());
 
-        if !self.ui.confirm(&msg)? {
+        if !self.confirm_action(&msg)? {
             return Ok(());
         }
 
         if self.has_additional_commits(&into, &branch)? {
+            let entries = self.changelog_entries(changelog::HOTFIX_KEYWORD)?;
+
             self.prepare_to_merge(&into)?;
 
             self.ver.patch += 1;
 
             self.commit_version()?;
-            self.update_changelog(changelog::HOTFIX_KEYWORD)?;
+            self.update_changelog(entries)?;
             self.update_changelog_header()?;
 
             if self.s.opts.request {
@@ -1549,10 +1948,12 @@ impl App {
             }
 
             Err(Error::Conflict(out)) => {
-                let version_file = self.s.version_file.clone();
-
-                self.git.run(&["reset", &version_file])?;
-                self.checkout(&[&version_file])?;
+                // files managed by a version script are unknown, so only the
+                // version file can be reset
+                if let Some(version_file) = self.source.file().map(str::to_owned) {
+                    self.git.run(&["reset", &version_file])?;
+                    self.checkout(&[&version_file])?;
+                }
 
                 Err(Error::Conflict(out))
             }
@@ -1563,13 +1964,6 @@ impl App {
 
     fn pull_branch(&mut self, branch: &str) -> Result<()> {
         if !self.remote_branch_exists(branch)? {
-            // compat: the script fails, so `pull` fails without a release branch
-            if self.compat() {
-                return Err(Error::GitFailed {
-                    args: format!("ls-remote --heads {}", self.s.origin),
-                });
-            }
-
             return Ok(());
         }
 
@@ -1583,23 +1977,6 @@ impl App {
     fn remote_stable_branches(&self) -> Result<Vec<String>> {
         let out = self.git.output(&["branch", "-r"])?;
         let mut branches = Vec::new();
-
-        // compat: hardcoded `origin` and `v`, every match on the line counts
-        if self.compat() {
-            let re = Regex::new(r"v[0-9]+\.[0-9]+").expect("valid regex");
-
-            for line in out.text.lines() {
-                if !line.contains("origin/") {
-                    continue;
-                }
-
-                for m in re.find_iter(line) {
-                    branches.push(m.as_str().to_owned());
-                }
-            }
-
-            return Ok(branches);
-        }
 
         let remote_prefix = format!("{}/", self.s.origin);
 
@@ -1642,12 +2019,7 @@ impl App {
 
         self.remote_exists()?;
 
-        // compat: tags are pushed to the default remote
-        if self.compat() {
-            self.push(&["--tags"])?;
-        } else {
-            self.push(&[&origin, "--tags"])?;
-        }
+        self.push(&[&origin, "--tags"])?;
 
         self.push(&[&origin, &dev])?;
         self.push(&[&origin, &main])?;
@@ -1679,6 +2051,8 @@ impl App {
 
         self.push(&[&origin, &branch])?;
 
+        self.ensure_provider()?;
+
         let url = self.remote_url(&origin)?;
         let upstream_url = self.remote_url(&upstream)?;
 
@@ -1704,87 +2078,96 @@ impl App {
 
         if !self.repo_exists() {
             self.ui.sayln("* Not a git repository");
-            self.ui.sayln("* - Run 'gf --init' to initialize OMGF");
+            self.ui.sayln(&format!("* - Run '{} --init' to initialize", self.s.opts.prog_name));
             self.ui.sayln("***");
             return Ok(());
         }
 
         // with --dry-run the version is not loaded yet
-        if !self.compat() && self.branch.is_empty() {
+        if self.branch.is_empty() {
             self.try_load_version_quietly();
         }
 
         let current = self.current_branch()?;
-        let s = self.script_name.clone();
+        let s = self.s.opts.prog_name.clone();
         let dev = self.s.dev_branch.clone();
 
-        // compat: only `hotfix-X.Y.Z` is recognized as a hotfix branch
-        let is_hotfix_branch = if self.compat() {
-            match Regex::new(r"(?i)^hotfix-[0-9]+\.[0-9]+\.[0-9]+$") {
-                Ok(re) => re.is_match(&current),
-                Err(_) => false,
-            }
-        } else {
-            self.classify(&current) == BranchKind::Hotfix
-        };
-
-        let release_name =
-            if self.compat() { "release".to_owned() } else { self.s.release_branch.clone() };
+        let is_hotfix_branch = self.classify(&current) == BranchKind::Hotfix;
+        let release_name = self.s.release_branch.clone();
 
         let on_stable = eq_nc(&current, "HEAD")
             || eq_nc(&current, &self.s.main_branch)
             || self.is_stable_name(&current);
 
-        let mut text = format!("* Current branch '{current}' is considered as ");
-
-        if on_stable {
+        let (kind, mut hints) = if on_stable {
             if self.hotfixable() {
-                text += "hotfixable stable branch.\n";
-                text += &format!("* - Run '{s}' to create hotfix or leave :)\n");
+                let hints = vec![format!("* - Run '{s}' to create hotfix or leave :)")];
+
+                ("hotfixable stable branch", hints)
             } else if current == "HEAD" {
-                text += "unknown.\n";
+                let mut hints = Vec::new();
 
                 if self.status_empty(true)? {
-                    text += "* - Checkout to existing branch\n";
+                    hints.push("* - Checkout to existing branch".to_owned());
                 }
+
+                ("unknown", hints)
             } else {
-                text += "stable branch (being) hotfixed.\n";
-                text += &format!("* - Run '{s}' to finish current hotfix or create new one.\n");
+                let hints =
+                    vec![format!("* - Run '{s}' to finish current hotfix or create new one.")];
+
+                ("stable branch (being) hotfixed", hints)
             }
         } else if eq_nc(&current, &dev) {
-            text += "developing branch.\n";
-            text += "* - Do some bugfixes...\n";
-            text += &format!("* - Run '{s} MYFEATURE' to create new feature.\n");
-            text += &format!("* - Run '{s} release' to create release branch.\n");
+            let hints = vec![
+                "* - Do some bugfixes...".to_owned(),
+                format!("* - Run '{s} MYFEATURE' to create new feature."),
+                format!("* - Run '{s} release' to create release branch."),
+            ];
+
+            ("developing branch", hints)
         } else if eq_nc(&current, &release_name) {
-            text += "release branch.\n";
-            text += "* - Do some bugfixes...\n";
-            text += &format!("* - Run '{s}' to merge only into '{dev}'.\n");
-            text += &format!("* - Run '{s} release' to create stable branch.\n");
+            let hints = vec![
+                "* - Do some bugfixes...".to_owned(),
+                format!("* - Run '{s}' to merge only into '{dev}'."),
+                format!("* - Run '{s} release' to create stable branch."),
+            ];
+
+            ("release branch", hints)
         } else if is_hotfix_branch {
-            text += "hotfix branch.\n";
-            text += "* - Do some hotfixes...\n";
-            text += &format!("* - Run '{s}' to merge hotfix into stable branch.\n");
+            let hints = vec![
+                "* - Do some hotfixes...".to_owned(),
+                format!("* - Run '{s}' to merge hotfix into stable branch."),
+            ];
+
+            ("hotfix branch", hints)
         } else {
-            text += "feature branch.\n";
-            text += "* - Develop current feature...\n";
-            text += &format!("* - Run '{s}' to merge it into '{dev}'.\n");
-        }
+            let hints = vec![
+                "* - Develop current feature...".to_owned(),
+                format!("* - Run '{s}' to merge it into '{dev}'."),
+            ];
+
+            ("feature branch", hints)
+        };
 
         if !self.status_empty(true)? {
-            text += "*\n";
-            text += "* - Local changes detected; see 'git status' for more info\n";
+            hints.push("*".to_owned());
+            hints.push("* - Local changes detected; see 'git status' for more info".to_owned());
         }
 
-        text += "***\n";
+        self.ui.sayln(&format!("* Current branch '{current}' is considered as {kind}."));
 
-        self.ui.say(&text);
+        for hint in hints {
+            self.ui.sayln(&hint);
+        }
+
+        self.ui.sayln("***");
 
         Ok(())
     }
 
     fn try_load_version_quietly(&mut self) {
-        let Ok(content) = fs::read_to_string(&self.s.version_file) else {
+        let Ok(Some(content)) = self.source.read() else {
             return;
         };
 

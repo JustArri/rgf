@@ -1,0 +1,8 @@
+@@ -36,6 +36,7 @@
+ ## [Unreleased]
+ ### Added
+  - Removed old thing
++
+ [Unreleased]: https://github.com/e2e/repo/compare/master...dev
+ ## refs/heads/master log
+ Initializing 'CHANGELOG.md' file

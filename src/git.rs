@@ -115,11 +115,8 @@ impl Git {
         reader.read_to_end(&mut buf).map_err(Error::GitSpawn)?;
         let status = child.wait().map_err(Error::GitSpawn)?;
 
-        let mut text = String::new();
-
-        if self.trace {
-            text.push_str(&format!("+ git {}\n", join_args(args)));
-        }
+        let mut text =
+            if self.trace { format!("+ git {}\n", join_args(args)) } else { String::new() };
 
         text.push_str(&String::from_utf8_lossy(&buf));
 
