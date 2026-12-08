@@ -66,3 +66,8 @@ every difference.
 - [Settings](docs/settings.md): configuration files and keys
 - [Version scripts](docs/version-scripts.md): keeping the version in
   `Cargo.toml`, `CMakeLists.txt` or elsewhere
+
+## License
+
+GNU General Public License version 3, see [LICENSE](LICENSE). The same license
+as omgf.
